@@ -7,14 +7,15 @@ import { apply } from "../lib/index.js";
 
 // ── apply(): configuration and project rule discovery ───────────────────────
 
-/** Minimal Cordis-like context: records handlers and warnings; `get("fs")`
- *  stays undefined so lib/fs.js falls back to the node filesystem. */
-function fakeContext() {
+/** Minimal Cordis-like context: records handlers, captures warnings, and
+ *  resolves only the services a test passes in. `get("fs")` stays undefined by
+ *  default so lib/fs.js falls back to the node filesystem. */
+function fakeContext(services = {}) {
 	const context = {
 		handlers: /* @__PURE__ */ new Map(),
 		warnings: [],
-		get() {
-			return void 0;
+		get(name) {
+			return services[name];
 		},
 		on(event, handler) {
 			context.handlers.set(event, handler);
@@ -31,18 +32,40 @@ function fakeContext() {
 }
 
 /** Minimal session surface the plugin consumes: `id`, `header.cwd`, and the
- *  event log through `snapshotEvents()` — the accessor the current
- *  @deepseek-ai/dsh-session exposes. The older `session.events` array is gone,
- *  so reading it here would throw instead of injecting. */
+ *  single-event reader (`seq` + `eventAt(seq)`) the current
+ *  @deepseek-ai/dsh-session exposes. {@link appendToLog} grows the log the way
+ *  the host does when it accepts a pre-step decision. */
 function fakeAgent(cwd, sessionId, events = []) {
-	return { session: { id: sessionId, header: { cwd }, snapshotEvents: () => events } };
+	const session = {
+		id: sessionId,
+		header: { cwd },
+		events,
+		get seq() {
+			return events.length;
+		},
+		eventAt: (seq) => events[seq]
+	};
+	return { session };
 }
 
-/** Run one agent/pre-step through the registered handler. */
+/** Simulate the host appending accepted user messages and emitting `session/event`. */
+function appendToLog(context, agent, messages) {
+	const handler = context.handlers.get("session/event");
+	assert.equal(typeof handler, "function");
+	for (const message of messages) {
+		const event = { type: "user/message", data: message };
+		if (Array.isArray(agent.session.events)) agent.session.events.push(event);
+		handler(agent.session, event);
+	}
+}
+
+/** Run one agent/pre-step, then let the host's durable append confirm any injected message. */
 async function runPreStep(context, agent) {
 	const handler = context.handlers.get("agent/pre-step");
 	assert.equal(typeof handler, "function");
-	return handler({ agent, messages: [], signal: void 0 }, async () => ({ kind: "enter", messages: [] }));
+	const decision = await handler({ agent, messages: [], signal: void 0 }, async () => ({ kind: "enter", messages: [] }));
+	appendToLog(context, agent, decision.messages);
+	return decision;
 }
 
 /** Record one observed file the way the harness reports it (see apply()'s
@@ -259,6 +282,85 @@ test("apply: a resumed session reads its log through the current session API", a
 				content: [{ type: "text", text: "<rules>\nstale snapshot\n</rules>" }]
 			}
 		}]);
+		const decision = await runPreStep(context, agent);
+		assert.match(injectedText(decision), /Resumed project rule\./);
+		assert.deepEqual(context.warnings, []);
+	} finally {
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+// ── apply(): session directory ───────────────────────────────────────────────
+
+test("apply: the live workingDirectory service wins over the session header", async () => {
+	const { workspace } = await makeProject();
+	try {
+		const originalRoot = join(workspace, "original");
+		const liveRoot = join(workspace, "live");
+		await mkdir(join(originalRoot, ".git"), { recursive: true });
+		await mkdir(join(liveRoot, ".git"), { recursive: true });
+		await mkdir(join(liveRoot, ".dsh", "rules"), { recursive: true });
+		await writeFile(join(liveRoot, ".dsh", "rules", "live.md"), "---\n---\nRule from the live directory.\n");
+		const context = fakeContext({ workingDirectory: { get: () => liveRoot } });
+		apply(context, projectOnlyConfig(liveRoot));
+		// The header keeps the directory the session started in; a `cd` only
+		// moves the service, so project rules must be loaded from the live one.
+		const decision = await runPreStep(context, fakeAgent(originalRoot, "cwd-service"));
+		assert.match(injectedText(decision), /Rule from the live directory\./);
+		assert.deepEqual(context.warnings, []);
+	} finally {
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+// ── apply(): snapshots are committed only after the host appends them ───────
+
+test("apply: a snapshot the host never commits is proposed again", async () => {
+	const { workspace, projectRoot } = await makeProject();
+	try {
+		await mkdir(join(projectRoot, ".dsh", "rules"), { recursive: true });
+		await writeFile(join(projectRoot, ".dsh", "rules", "style.md"), "---\n---\nAlways-on rule.\n");
+		const context = fakeContext();
+		apply(context, projectOnlyConfig(projectRoot));
+		const agent = fakeAgent(projectRoot, "unconfirmed");
+		const handler = context.handlers.get("agent/pre-step");
+		const propose = () => handler({ agent, messages: [], signal: void 0 }, async () => ({ kind: "enter", messages: [] }));
+		const first = await propose();
+		assert.equal(first.messages.length, 1);
+		// The host rejected or aborted the step: nothing reached the durable log.
+		const second = await propose();
+		assert.equal(second.messages.length, 1, "an unconfirmed snapshot must be proposed again");
+		const third = await runPreStep(context, agent);
+		assert.equal(third.messages.length, 1);
+		const fourth = await runPreStep(context, agent);
+		assert.deepEqual(fourth.messages, [], "a committed snapshot must not be re-sent");
+		assert.deepEqual(context.warnings, []);
+	} finally {
+		await rm(workspace, { recursive: true, force: true });
+	}
+});
+
+test("apply: a host without seq/eventAt still seeds through snapshotEvents()", async () => {
+	const { workspace, projectRoot } = await makeProject();
+	try {
+		await mkdir(join(projectRoot, ".dsh", "rules"), { recursive: true });
+		await writeFile(join(projectRoot, ".dsh", "rules", "style.md"), "---\n---\nResumed project rule.\n");
+		const context = fakeContext();
+		apply(context, projectOnlyConfig(projectRoot));
+		// Pre-0.2 hosts expose only the materialized reader.
+		const agent = {
+			session: {
+				id: "legacy-reader",
+				header: { cwd: projectRoot },
+				snapshotEvents: () => [{
+					type: "user/message",
+					data: {
+						source: { kind: "plugin:dsh-rules", form: "notice", summary: "Active rules: style" },
+						content: [{ type: "text", text: "<rules>\nstale snapshot\n</rules>" }]
+					}
+				}]
+			}
+		};
 		const decision = await runPreStep(context, agent);
 		assert.match(injectedText(decision), /Resumed project rule\./);
 		assert.deepEqual(context.warnings, []);

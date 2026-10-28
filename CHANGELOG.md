@@ -2,6 +2,34 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.12] — 2026-10-28
+
+### Fixed
+
+- The session directory now resolves through the live `workingDirectory` service before the
+  session header. `header.cwd` only records where a session started, so a session that changed
+  directory loaded project rules and `# Path:` sections from the old root; glob activation was
+  already masked by the per-file root fallback.
+- Snapshot bookkeeping is committed only after the host durably appends the message
+  (`session/event` → `commitSnapshot`); `compose()` no longer writes `lastInjected`. A step the
+  host rejects or aborts is proposed again on the next step instead of silently losing rules.
+
+### Changed
+
+- Resumed sessions seed their last snapshot through the host's single-event reader
+  (`seq` + `eventAt(seq)`) instead of materializing the whole log; hosts before 0.2.x still seed
+  through `snapshotEvents()` as a compatibility fallback. Both readers belong to the deprecated
+  synchronous-read family — a session projection is the long-term replacement.
+
+### Docs
+
+- Rule files must carry a `---` frontmatter block (it may be empty); a `.md` without one is
+  ignored and warned about once. Document this in the README, fix the example rule that ignored
+  it, and repair the truncated README tail.
+- Test count is 52: the suite now simulates the host's durable append (exercising snapshot
+  commit), and covers a live `workingDirectory` service against a stale header, an unconfirmed
+  proposal being retried, and the `snapshotEvents()` fallback.
+
 ## [0.1.11] — 2026-10-22
 
 ### Changed

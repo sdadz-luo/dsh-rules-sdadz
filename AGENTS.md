@@ -16,12 +16,14 @@
 4. **`ctx` 上的可选服务一律用 `ctx.get("name")` 取**，不要直接 `ctx.name`——
    服务未挂载时属性访问会抛异常，会把 `touch()` / `compose()` 一起打断（0.1.8 的教训）。
 5. 规则正文是**用户内容**，渲染必须保持 `&`、`<` 转义，不能出现能闭合 `<rules>` 框架的路径。
+6. **快照状态只在宿主 durably append 之后提交**（`session/event` → `commitSnapshot`）；
+   `compose()` 不得写 `lastInjected`，否则被拒绝 / 中断的步骤会永久丢规则（0.1.12 的教训）。
 
 ## 结构
 
 | 路径 | 作用 |
 |---|---|
-| `lib/index.js` | Cordis 插件入口：配置 schema、`fs/observed` 跟踪、`agent/pre-step` 注入、会话状态 |
+| `lib/index.js` | Cordis 插件入口：配置 schema、`fs/observed` 跟踪、`session/event` 快照提交、`agent/pre-step` 注入、会话状态 |
 | `lib/rules.js` | 纯逻辑：frontmatter / `# Path:` 解析、picomatch 编译、优先级合并、预算渲染 |
 | `lib/fs.js` | 规则源发现与读取：优先 harness `fs` 服务，缺失时回退 Node fs |
 | `test/apply.test.mjs` | 插件行为测试：touch → compose → 注入消息，含 source 形状与恢复会话 |
@@ -36,7 +38,7 @@ node --test
 Remove-Item node_modules -Recurse -Force
 ```
 
-- 期望 **49 项全过**；改动了 source kind、预算或匹配逻辑时必须同步更新 `test/apply.test.mjs`。
+- 期望 **52 项全过**；改动了 source kind、预算或匹配逻辑时必须同步更新 `test/apply.test.mjs`。
 - **测完必须删 `node_modules`**：本插件会被 `file:` 安装进 profile，
   若源码目录保留 `node_modules`，其中的 `@deepseek-ai/*` 副本可能遮蔽宿主模块。
 
